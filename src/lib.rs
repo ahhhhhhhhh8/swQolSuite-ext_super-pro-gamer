@@ -7,6 +7,7 @@ pub mod tweaks;
 pub mod types;
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use figment::providers::{Format, Toml};
@@ -44,6 +45,9 @@ use tweaks::{Tweak, TweakConfig, TweakWrapper};
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use image::EncodableLayout;
+
+// Prevent re-entrant eject requests while cleanup and hook draining are in progress.
+static EJECTING: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::missing_safety_doc)]
 #[allow(non_snake_case)]
@@ -208,19 +212,40 @@ impl MainHud {
     }
 
     fn uninit(&mut self) {
+        if EJECTING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
         let mut ok = true;
 
-        let map = std::mem::take(&mut self.tweaks);
-
-        for (mut tw, _) in map {
+        // Restore custom tweak state first. Keep wrappers alive: their settings
+        // own detours and trampolines until hudhook has completed its drain.
+        for (tw, _) in &mut self.tweaks {
             if let Err(e) = tw.uninit() {
                 self.errors.entry(tw.title().to_owned()).or_default().push(e);
                 ok = false;
             }
         }
 
+        // Disable setting-owned injections and detours without dropping them.
+        for (tw, _) in &mut self.tweaks {
+            if let Err(e) = tw.reset_to_vanilla() {
+                self.errors.entry(tw.title().to_owned()).or_default().push(e);
+                ok = false;
+            }
+        }
+
         if ok {
-            eject();
+            // Drain calls into game-thread detours/injections before hudhook starts
+            // disabling its render hook and performing its own trampoline drain.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                eject();
+            });
+        } else {
+            // Do not unload after a failed cleanup; surface the error and allow retry.
+            EJECTING.store(false, Ordering::Release);
+            self.show = true;
         }
     }
 }
@@ -315,6 +340,10 @@ impl ImguiRenderLoop for MainHud {
             .ok();
     }
     fn render(&mut self, ui: &mut Ui) {
+        if EJECTING.load(Ordering::Acquire) {
+            return;
+        }
+        let mut do_eject = false;
         if ui.is_key_pressed_no_repeat(Key::F3) {
             let was_fully_closed = !self.show && self.menu_anim_started.is_none();
             self.show = !self.show;
@@ -468,7 +497,7 @@ impl ImguiRenderLoop for MainHud {
                 ui.text(&self.version_string);
                 ui.text("[F3] show up  |  [F4] free mouse");
                 if ui.button("remove") {
-                    self.uninit();
+                    do_eject = true;
                 }
             });
 
@@ -633,9 +662,17 @@ impl ImguiRenderLoop for MainHud {
         frame_rounding.end();
         child_rounding.end();
         window_rounding.end();
+
+        if do_eject {
+            self.uninit();
+        }
     }
 
     fn message_filter(&self, io: &Io) -> MessageFilter {
+        if EJECTING.load(Ordering::Acquire) {
+            return MessageFilter::empty();
+        }
+
         if tweaks::free_mouse::is_active() {
             // The menu owns the mouse: keep mouse input (including raw input, which drives
             // mouse-look) away from the game, but let the keyboard through unless a text

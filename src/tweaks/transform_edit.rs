@@ -19,7 +19,8 @@ const EDIT_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 const SHIFT_COPY_TRANSFORM_DEFAULTS: Defaults<bool> = Defaults::new(true, false);
 
 type UpdateQuaternionFn = extern "fastcall" fn(*mut Transform);
-type EditorDestructorFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
+// Scalar deleting destructor signature used by the game's x64 ABI.
+type EditorDestructorFn = extern "system" fn(usize, u32) -> usize;
 type SetPlacingComponentFn = extern "fastcall" fn(*mut GameStateEditor, *mut ());
 
 static mut UPDATE_QUATERNION_FN: Option<UpdateQuaternionFn> = None;
@@ -142,15 +143,21 @@ impl Tweak for TransformEditTweak {
 
         let editor_destructor_detour = unsafe {
             #[no_mangle]
-            extern "fastcall" fn editor_destructor_hook(
-                editor: *mut GameStateEditor,
-                param_2: *mut (),
-            ) {
+            extern "system" fn editor_destructor_hook(editor: usize, flags: u32) -> usize {
                 unsafe {
                     TRANSFORM = None;
+                    PENDING_APPLY.store(false, Ordering::Release);
+
                     let editor_destructor: EditorDestructorFn =
                         EDITOR_DESTRUCTOR_FN.unwrap_unchecked();
-                    editor_destructor(editor, param_2);
+                    let result = editor_destructor(editor, flags);
+
+                    // update_quaternion_hook may have run inside the original destructor.
+                    // Do not leave a pointer to the editor after its destruction.
+                    TRANSFORM = None;
+                    PENDING_APPLY.store(false, Ordering::Release);
+
+                    result
                 }
             }
 
@@ -313,6 +320,8 @@ impl Tweak for TransformEditTweak {
 
     fn uninit(&mut self) -> anyhow::Result<()> {
         self.reset_transform();
+        self.disable_quaternion_slerp_injection.remove_injection();
+        self.safety_check_inject.remove_injection();
 
         Ok(())
     }
