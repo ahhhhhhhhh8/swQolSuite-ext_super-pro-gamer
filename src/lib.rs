@@ -42,7 +42,7 @@ use tweaks::transform_edit::TransformEditTweak;
 use tweaks::tsunami_magnitude::TsunamiMagnitudeTweak;
 use tweaks::weather_events::WeatherEventsTweak;
 use tweaks::{Tweak, TweakConfig, TweakWrapper};
-use windows::Win32::Foundation::HINSTANCE;
+use windows::Win32::Foundation::{BOOL, HINSTANCE, TRUE};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use image::EncodableLayout;
 
@@ -52,7 +52,11 @@ static EJECTING: AtomicBool = AtomicBool::new(false);
 #[allow(clippy::missing_safety_doc)]
 #[allow(non_snake_case)]
 #[no_mangle]
-pub unsafe extern "stdcall" fn DllMain(hmodule: HINSTANCE, reason: u32, _: *mut std::ffi::c_void) {
+pub unsafe extern "stdcall" fn DllMain(
+    hmodule: HINSTANCE,
+    reason: u32,
+    _: *mut std::ffi::c_void,
+) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         trace!("DllMain()");
         std::thread::spawn(move || {
@@ -79,6 +83,11 @@ pub unsafe extern "stdcall" fn DllMain(hmodule: HINSTANCE, reason: u32, _: *mut 
             }
         });
     }
+
+    // DllMain must return TRUE explicitly. Without a return type the loader reads whatever is
+    // left in RAX, and if its low byte is 0 the load is treated as failed: the DLL gets unloaded
+    // right away and the thread spawned above starts in unmapped memory and crashes the game.
+    TRUE
 }
 
 struct MainHud {
