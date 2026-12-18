@@ -1,0 +1,31 @@
+name: Autobuild
+
+on:
+  push:
+    branches: [ "xenograft" ]
+
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: benjlevesque/short-sha@v3.0
+        id: short-sha
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/xenograft' }}
+      
+      - name: Build
+        run: cargo build --release --verbose
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: "swQolSuite-XG-${{ steps.short-sha.outputs.sha }}"
+          path: |
+            target/x86_64-pc-windows-msvc/release/swqols-inject.exe
+            target/x86_64-pc-windows-msvc/release/swqols.dll
